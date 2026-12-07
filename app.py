@@ -1,14 +1,17 @@
 import os
-from pathlib import Path
+import re
 import shutil
+from pathlib import Path
+
 import gdown
+import openpyxl
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
 # ============================================================
-# CONFIGURAÇÃO E CONEXÃO COM GOOGLE DRIVE (NUVEM + LOCAL)
+# CONFIGURAÇÃO DA PÁGINA
 # ============================================================
 st.set_page_config(
     page_title="Dashboard ArtSlicer 3D",
@@ -16,52 +19,19 @@ st.set_page_config(
     layout="wide",
 )
 
-# 1. Cole aqui o link compartilhado da pasta "0. RELATÓRIOS" do Google Drive
-LINK_PASTA_DRIVE = "COLE_AQUI_O_LINK_DA_PASTA_0_RELATORIOS"
 
-PASTA_LOCAL = r"H:\Meu Drive\PROJETO - ARTSLICER-3D\ADMINISTRATIVO\CONTROLE FINANCEIRO\0. RELATÓRIOS"
-PASTA_NUVEM = "dados_drive_nuvem"
-
-
-@st.cache_data(ttl=600, show_spinner="Sincronizando relatórios com o Google Drive...")
-def obter_pasta_relatorios(link_drive):
-    """Usa a pasta H:\ se estiver no seu PC, ou baixa do Google Drive se estiver na nuvem."""
-    if os.path.exists(PASTA_LOCAL):
-        return PASTA_LOCAL
-
-    if link_drive and "COLE_AQUI" not in link_drive:
-        if os.path.exists(PASTA_NUVEM):
-            shutil.rmtree(PASTA_NUVEM)
-        os.makedirs(PASTA_NUVEM, exist_ok=True)
-        gdown.download_folder(
-            url=link_drive,
-            output=PASTA_NUVEM,
-            quiet=True,
-            use_cookies=False,
-        )
-        return PASTA_NUVEM
-
-    return PASTA_LOCAL
-
-
-PASTA_RELATORIOS = os.getenv("ARTSLICER_PASTA_RELATORIOS", obter_pasta_relatorios(LINK_PASTA_DRIVE))
-
-MARGENS_POR_CANAL = {
-    "Shopee": 0.35,
-    "Nuvemshop": 0.55,
-    "Vendas Diretas": 0.60,
-    "TikTok Shop": 0.40,
-}
-
-MESES = {
-    1: "Janeiro", 2: "Fevereiro", 3: "Março", 4: "Abril",
-    5: "Maio", 6: "Junho", 7: "Julho", 8: "Agosto",
-    9: "Setembro", 10: "Outubro", 11: "Novembro", 12: "Dezembro",
-}
+def obter_secret(chave, padrao=None):
+    """Lê um valor de st.secrets com segurança (funciona na nuvem e localmente)."""
+    try:
+        if chave in st.secrets:
+            return st.secrets[chave]
+    except Exception:
+        pass
+    return padrao
 
 
 # ============================================================
-# ESTILO
+# ESTILO (TEMA ESCURO ARTSLICER 3D)
 # ============================================================
 st.markdown(
     """
@@ -137,10 +107,116 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+
+# ============================================================
+# AUTENTICAÇÃO (TELA DE LOGIN PARA NUVEM E COLABORADORES)
+# ============================================================
+PASTA_LOCAL = r"H:\Meu Drive\PROJETO - ARTSLICER-3D\ADMINISTRATIVO\CONTROLE FINANCEIRO\0. RELATÓRIOS"
+PASTA_NUVEM = "dados_drive_nuvem"
+RODANDO_LOCAL = os.path.exists(PASTA_LOCAL)
+
+
+def checar_login():
+    """Exige login usando [usuarios] do st.secrets. Libera direto no PC local se sem secrets."""
+    usuarios = obter_secret("usuarios")
+
+    if not usuarios:
+        if RODANDO_LOCAL:
+            st.session_state["autenticado"] = True
+            st.session_state["usuario_atual"] = "Local"
+            return True
+        st.error(
+            "⚠️ Acesso bloqueado por segurança: configure a seção `[usuarios]` "
+            "em **Settings → Secrets** no Streamlit Cloud."
+        )
+        return False
+
+    if st.session_state.get("autenticado"):
+        return True
+
+    col_esq, col_centro, col_dir = st.columns([1, 1.2, 1])
+    with col_centro:
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.title("🔒 Acesso Restrito")
+        st.markdown("**Painel de Metas Consolidado - ArtSlicer 3D**")
+
+        with st.form("form_login"):
+            usuario = st.text_input("Usuário", placeholder="Digite seu usuário")
+            senha = st.text_input("Senha", type="password", placeholder="Digite sua senha")
+            entrar = st.form_submit_button("Entrar")
+
+        if entrar:
+            usuario_limpo = usuario.strip()
+            if usuario_limpo in usuarios and str(usuarios[usuario_limpo]) == senha:
+                st.session_state["autenticado"] = True
+                st.session_state["usuario_atual"] = usuario_limpo
+                st.rerun()
+            else:
+                st.error("Usuário ou senha incorretos.")
+
+    return False
+
+
+if not checar_login():
+    st.stop()
+
+
+# ============================================================
+# CONEXÃO COM GOOGLE DRIVE (NUVEM + LOCAL)
+# ============================================================
+LINK_PASTA_DRIVE = obter_secret(
+    "LINK_PASTA_DRIVE",
+    os.getenv("ARTSLICER_LINK_DRIVE", ""),
+)
+
+
+@st.cache_data(ttl=600, show_spinner="Sincronizando relatórios com o Google Drive...")
+def obter_pasta_relatorios(link_drive):
+    """Usa a pasta H:\\ se estiver no seu PC, ou baixa do Google Drive se estiver na nuvem."""
+    if os.path.exists(PASTA_LOCAL):
+        return PASTA_LOCAL, None
+
+    if link_drive and "COLE_AQUI" not in link_drive:
+        try:
+            if os.path.exists(PASTA_NUVEM):
+                shutil.rmtree(PASTA_NUVEM)
+            os.makedirs(PASTA_NUVEM, exist_ok=True)
+            gdown.download_folder(
+                url=link_drive,
+                output=PASTA_NUVEM,
+                quiet=True,
+                use_cookies=False,
+            )
+            return PASTA_NUVEM, None
+        except Exception as erro:
+            return PASTA_NUVEM, f"Erro ao baixar pasta do Google Drive: {erro}"
+
+    return PASTA_LOCAL, "LINK_PASTA_DRIVE não configurado em Settings → Secrets."
+
+
+PASTA_PADRAO_DRIVE, ERRO_SYNC_DRIVE = obter_pasta_relatorios(LINK_PASTA_DRIVE)
+PASTA_RELATORIOS = os.getenv("ARTSLICER_PASTA_RELATORIOS", PASTA_PADRAO_DRIVE)
+
+MARGENS_POR_CANAL = {
+    "Shopee": 0.35,
+    "Nuvemshop": 0.55,
+    "Vendas Diretas": 0.60,
+    "TikTok Shop": 0.40,
+}
+
+MESES = {
+    1: "Janeiro", 2: "Fevereiro", 3: "Março", 4: "Abril",
+    5: "Maio", 6: "Junho", 7: "Julho", 8: "Agosto",
+    9: "Setembro", 10: "Outubro", 11: "Novembro", 12: "Dezembro",
+}
+
 st.title("🚀 Painel de Metas Consolidado - ArtSlicer 3D")
 st.markdown(
     "Ambiente de alta performance para monitoramento de faturamento, metas e ritmo de vendas."
 )
+
+if ERRO_SYNC_DRIVE:
+    st.warning(f"⚠️ {ERRO_SYNC_DRIVE}")
 
 
 # ============================================================
@@ -154,7 +230,6 @@ def parse_currency(value):
     if isinstance(value, (int, float)):
         return float(value)
 
-    # Remove R$, BRL e espaços extras
     text = (
         str(value)
         .strip()
@@ -166,7 +241,6 @@ def parse_currency(value):
     if not text:
         return 0.0
 
-    # Trata formatos como 1.234,56 e 1234,56
     if "," in text and "." in text:
         if text.rfind(",") > text.rfind("."):
             text = text.replace(".", "").replace(",", ".")
@@ -233,13 +307,8 @@ def ler_csv(caminho):
     )
 
 
-
 def ler_excel(caminho, canal):
     """Lê Excel com padrão fixo traduzido para TikTok Shop e leitor dinâmico para Shopee/Outros."""
-    import os
-    import re
-    import openpyxl
-
     nome_arq = os.path.basename(caminho).upper()
     eh_tiktok = (
         canal == "TikTok Shop" or "TIK" in nome_arq or "TIKTOK" in nome_arq
@@ -280,7 +349,6 @@ def ler_excel(caminho, canal):
 
         df_tik = pd.DataFrame(linhas_validas)
 
-        # 1. Localiza a coluna do Valor Final ('SKU Subtotal After Discount' = 5ª coluna com BRL)
         cols_brl = [
             col
             for col in df_tik.columns
@@ -288,7 +356,6 @@ def ler_excel(caminho, canal):
         ]
         col_valor_idx = cols_brl[4] if len(cols_brl) >= 5 else cols_brl[0]
 
-        # 2. Procura a coluna que tem a Data real da venda na planilha do TikTok (ex: 14/11/2026 ou 2026-11-14)
         datas_encontradas = None
         padrao_data = re.compile(
             r"(\d{2}/\d{2}/\d{4})|(\d{4}-\d{2}-\d{2})"
@@ -296,7 +363,6 @@ def ler_excel(caminho, canal):
         for col in df_tik.columns:
             amostra = " ".join(df_tik[col].head(5).astype(str).tolist())
             if padrao_data.search(amostra):
-                # Extrai e padroniza para DD/MM/YYYY (para o filtro de mês no Brasil nunca inverter dia e mês!)
                 datas_col = []
                 for val in df_tik[col].astype(str):
                     m_br = re.search(r"(\d{2})/(\d{2})/(\d{4})", val)
@@ -315,7 +381,6 @@ def ler_excel(caminho, canal):
                     datas_encontradas = datas_col
                     break
 
-        # Fallback: se não achou coluna de data na planilha, monta em DD/MM/YYYY pelo nome do arquivo
         mapa_meses = {
             "JANEIRO": "01",
             "FEVEREIRO": "02",
@@ -347,8 +412,6 @@ def ler_excel(caminho, canal):
             else [data_padrao_br] * len(df_tik)
         )
 
-        # 3. Colunas fixas do TikTok traduzidas para o padrão Shopee (em Português):
-        # Col 0 = Order ID, Col 2 = Status, Col 8 = Product Name, Col 9 = Variation, Col 11 = Quantity
         col_prod_idx = 8 if df_tik.shape[1] > 8 else 0
         col_status_idx = 2 if df_tik.shape[1] > 2 else 0
         col_var_idx = 9 if df_tik.shape[1] > 9 else 0
@@ -399,21 +462,21 @@ def ler_excel(caminho, canal):
         caminho, sheet_name=primeira_aba, skiprows=linha_cabecalho
     )
     df.columns = [str(c).strip() for c in df.columns]
-    return df    
+    return df
+
 
 def localizar_coluna(colunas, opcoes):
-    """Retorna a primeira coluna que corresponda aos nomes conhecidos (sem erro de float)."""
+    """Retorna a primeira coluna que corresponda aos nomes conhecidos."""
     colunas_limpas = [str(c).strip().lower() for c in colunas if pd.notna(c)]
     for opcao in opcoes:
         op_lower = str(opcao).strip().lower()
-        # Busca exata primeiro
         if op_lower in colunas_limpas:
             return op_lower
-        # Busca parcial caso a planilha tenha espaços ou termos extras
         for col in colunas_limpas:
             if op_lower in col:
                 return col
     return None
+
 
 @st.cache_data(show_spinner="Lendo e consolidando os relatórios...")
 def carregar_dados_consolidados(pasta_principal):
@@ -552,6 +615,15 @@ def formatar_reais(valor):
     return f"R$ {valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
+def converter_data_segura(serie):
+    s = serie.astype(str).str.strip()
+    mask_iso = s.str.match(r"^\d{4}-\d{2}-\d{2}")
+    res = pd.Series(pd.NaT, index=s.index, dtype="datetime64[ns]")
+    res[mask_iso] = pd.to_datetime(s[mask_iso], errors="coerce")
+    res[~mask_iso] = pd.to_datetime(s[~mask_iso], dayfirst=True, errors="coerce")
+    return res
+
+
 # ============================================================
 # ESTADO DA META E CONFIGURAÇÃO DA PASTA
 # ============================================================
@@ -560,6 +632,15 @@ if "meta_mensal" not in st.session_state:
 if "editando_meta" not in st.session_state:
     st.session_state.editando_meta = False
 
+if obter_secret("usuarios"):
+    usuario_logado = st.session_state.get("usuario_atual", "")
+    st.sidebar.markdown(f"👤 Conectado como: **{usuario_logado}**")
+    if st.sidebar.button("🚪 Sair"):
+        st.session_state["autenticado"] = False
+        st.session_state["usuario_atual"] = None
+        st.rerun()
+    st.sidebar.markdown("---")
+
 st.sidebar.markdown("### 📁 Origem dos Relatórios")
 pasta_relatorios = st.sidebar.text_input(
     "Caminho da pasta",
@@ -567,6 +648,7 @@ pasta_relatorios = st.sidebar.text_input(
     help="Informe o caminho local ou sincronizado do Google Drive.",
 )
 if st.sidebar.button("🔄 Recarregar relatórios"):
+    obter_pasta_relatorios.clear()
     carregar_dados_consolidados.clear()
     st.rerun()
 
@@ -965,3 +1047,94 @@ if not df_filtrado.empty:
         )
 else:
     st.info("A DRE será exibida quando houver vendas válidas nos filtros.")
+
+
+# ============================================================
+# SEÇÃO: EVOLUÇÃO DE FATURAMENTO POR IMPRESSORA
+# ============================================================
+st.markdown("---")
+st.subheader("🖨️ Desempenho e Faturamento por Impressora")
+
+col_ctrl1, col_ctrl2 = st.columns([1, 2])
+
+with col_ctrl1:
+    qtd_impressoras = st.number_input(
+        "Número de Impressoras:",
+        min_value=1,
+        max_value=100,
+        value=1,
+        step=1,
+        key="input_imp_grafico",
+    )
+
+with col_ctrl2:
+    granularidade = st.radio(
+        "Agrupar visualização por:",
+        options=["Diário", "Mensal", "Anual"],
+        horizontal=True,
+        index=1,
+        key="radio_gran_grafico",
+    )
+
+if not df_filtrado.empty:
+    df_imp = df_filtrado.copy()
+    df_imp["Data_dt"] = converter_data_segura(df_imp["Data_Venda"])
+    df_imp = df_imp.dropna(subset=["Data_dt"])
+
+    if granularidade == "Diário":
+        df_imp["Periodo"] = df_imp["Data_dt"].dt.strftime("%Y-%m-%d")
+    elif granularidade == "Mensal":
+        df_imp["Periodo"] = df_imp["Data_dt"].dt.strftime("%Y-%m")
+    else:
+        df_imp["Periodo"] = df_imp["Data_dt"].dt.strftime("%Y")
+
+    df_agrupado = df_imp.groupby("Periodo", as_index=False)["Valor_Final"].sum()
+    df_agrupado = df_agrupado.sort_values("Periodo")
+    df_agrupado["Fat_Por_Impressora"] = df_agrupado["Valor_Final"] / qtd_impressoras
+
+    media_periodo = (
+        df_agrupado["Fat_Por_Impressora"].mean() if not df_agrupado.empty else 0.0
+    )
+
+    st.metric(
+        label=(
+            f"Média {granularidade} por Impressora "
+            f"({qtd_impressoras} máquina{'s' if qtd_impressoras > 1 else ''})"
+        ),
+        value=formatar_reais(media_periodo),
+    )
+
+    if not df_agrupado.empty:
+        fig_imp = px.bar(
+            df_agrupado,
+            x="Periodo",
+            y="Fat_Por_Impressora",
+            text_auto=".2f",
+            labels={
+                "Periodo": f"Período ({granularidade})",
+                "Fat_Por_Impressora": "Faturamento / Impressora (R$)",
+            },
+            title=f"Faturamento {granularidade} por Impressora ({qtd_impressoras}x)",
+        )
+        fig_imp.update_traces(
+            marker_color="#00CC96",
+            texttemplate="R$ %{y:,.2f}",
+            textposition="outside",
+        )
+        fig_imp.update_layout(
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            font=dict(color="#E6EDF3", size=12),
+            xaxis=dict(type="category", showgrid=False),
+            yaxis=dict(
+                title="Faturamento por Máquina (R$)",
+                showgrid=True,
+                gridcolor="#30363D",
+            ),
+            hovermode="x unified",
+        )
+        st.plotly_chart(fig_imp, use_container_width=True)
+    else:
+        st.info("Sem dados suficientes no filtro atual para gerar o gráfico por impressora.")
+else:
+    st.info("Sem dados suficientes no filtro atual para gerar o gráfico por impressora.")
