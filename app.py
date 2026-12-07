@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import re
 import shutil
@@ -11,7 +12,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseDownload
+from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 
 # ============================================================
 # CONFIGURAÇÃO DA PÁGINA
@@ -116,6 +117,7 @@ st.markdown(
 # ============================================================
 PASTA_LOCAL = r"H:\Meu Drive\PROJETO - ARTSLICER-3D\ADMINISTRATIVO\CONTROLE FINANCEIRO\0. RELATÓRIOS"
 PASTA_NUVEM = "dados_drive_nuvem"
+NOME_ARQUIVO_META = "config_meta.json"
 RODANDO_LOCAL = os.path.exists(PASTA_LOCAL)
 
 
@@ -179,13 +181,136 @@ def extrair_id_pasta(link_ou_id: str) -> str:
     return match.group(1) if match else str(link_ou_id).strip()
 
 
-def baixar_pasta_drive_api(folder_id: str, destino_local: str, creds_info: dict):
-    """Baixa recursivamente todos os arquivos e subpastas via Google Drive API."""
+def criar_servico_drive(creds_info: dict):
+    """Inicializa o cliente da Google Drive API com permissão de leitura e gravação."""
     creds = service_account.Credentials.from_service_account_info(
         creds_info,
-        scopes=["https://www.googleapis.com/auth/drive.readonly"],
+        scopes=["https://www.googleapis.com/auth/drive"],
     )
-    service = build("drive", "v3", credentials=creds)
+    return build("drive", "v3", credentials=creds)
+
+
+def carregar_meta_persistente(padrao: float = 15000.0) -> float:
+    """Lê a meta salva na pasta local (PC) ou no Google Drive (Nuvem)."""
+    caminho_local_meta = os.path.join(PASTA_LOCAL, NOME_ARQUIVO_META)
+    if os.path.exists(caminho_local_meta):
+        try:
+            with open(caminho_local_meta, "r", encoding="utf-8") as f:
+                dados = json.load(f)
+                return float(dados.get("meta_mensal", padrao))
+        except Exception:
+            pass
+
+    creds_secret = obter_secret("gcp_service_account")
+    if creds_secret and LINK_PASTA_DRIVE and "COLE_AQUI" not in LINK_PASTA_DRIVE:
+        try:
+            service = criar_servico_drive(dict(creds_secret))
+            folder_id = extrair_id_pasta(LINK_PASTA_DRIVE)
+            resp = (
+                service.files()
+                .list(
+                    q=(
+                        f"name = '{NOME_ARQUIVO_META}' and "
+                        f"'{folder_id}' in parents and trashed = false"
+                    ),
+                    fields="files(id)",
+                )
+                .execute()
+            )
+            arquivos = resp.get("files", [])
+            if arquivos:
+                request = service.files().get_media(fileId=arquivos[0]["id"])
+                buffer = io.BytesIO()
+                downloader = MediaIoBaseDownload(buffer, request)
+                done = False
+                while not done:
+                    _, done = downloader.next_chunk()
+                buffer.seek(0)
+                dados = json.loads(buffer.read().decode("utf-8"))
+                return float(dados.get("meta_mensal", padrao))
+        except Exception:
+            pass
+
+    if os.path.exists(NOME_ARQUIVO_META):
+        try:
+            with open(NOME_ARQUIVO_META, "r", encoding="utf-8") as f:
+                dados = json.load(f)
+                return float(dados.get("meta_mensal", padrao))
+        except Exception:
+            pass
+
+    return padrao
+
+
+def salvar_meta_persistente(nova_meta: float):
+    """Grava a meta em config_meta.json na pasta local (PC) e no Google Drive (Nuvem)."""
+    conteudo_json = json.dumps({"meta_mensal": float(nova_meta)}, indent=2)
+
+    if os.path.exists(PASTA_LOCAL):
+        try:
+            caminho_local_meta = os.path.join(PASTA_LOCAL, NOME_ARQUIVO_META)
+            with open(caminho_local_meta, "w", encoding="utf-8") as f:
+                f.write(conteudo_json)
+            return True, "Meta salva e sincronizada com a pasta do Google Drive!"
+        except Exception as erro:
+            return False, f"Erro ao salvar meta localmente: {erro}"
+
+    try:
+        with open(NOME_ARQUIVO_META, "w", encoding="utf-8") as f:
+            f.write(conteudo_json)
+    except Exception:
+        pass
+
+    creds_secret = obter_secret("gcp_service_account")
+    if creds_secret and LINK_PASTA_DRIVE and "COLE_AQUI" not in LINK_PASTA_DRIVE:
+        try:
+            service = criar_servico_drive(dict(creds_secret))
+            folder_id = extrair_id_pasta(LINK_PASTA_DRIVE)
+            resp = (
+                service.files()
+                .list(
+                    q=(
+                        f"name = '{NOME_ARQUIVO_META}' and "
+                        f"'{folder_id}' in parents and trashed = false"
+                    ),
+                    fields="files(id)",
+                )
+                .execute()
+            )
+            arquivos = resp.get("files", [])
+            media = MediaIoBaseUpload(
+                io.BytesIO(conteudo_json.encode("utf-8")),
+                mimetype="application/json",
+                resumable=False,
+            )
+
+            if arquivos:
+                service.files().update(
+                    fileId=arquivos[0]["id"],
+                    media_body=media,
+                ).execute()
+            else:
+                service.files().create(
+                    body={"name": NOME_ARQUIVO_META, "parents": [folder_id]},
+                    media_body=media,
+                    fields="id",
+                ).execute()
+
+            return True, "Meta salva permanentemente no Google Drive!"
+        except Exception as erro:
+            return (
+                False,
+                "Não foi possível gravar no Google Drive. Confira se "
+                "`leitor-dashboard@...` está como **Editor** na pasta "
+                f"`0. RELATÓRIOS`. ({erro})",
+            )
+
+    return False, "Meta salva apenas nesta sessão (Drive não configurado)."
+
+
+def baixar_pasta_drive_api(folder_id: str, destino_local: str, creds_info: dict):
+    """Baixa recursivamente todos os arquivos e subpastas via Google Drive API."""
+    service = criar_servico_drive(creds_info)
 
     def _baixar_recursivo(id_pasta: str, caminho_atual: str):
         os.makedirs(caminho_atual, exist_ok=True)
@@ -205,6 +330,9 @@ def baixar_pasta_drive_api(folder_id: str, destino_local: str, creds_info: dict)
                 nome = item["name"]
                 mime = item["mimeType"]
                 item_id = item["id"]
+
+                if nome == NOME_ARQUIVO_META:
+                    continue
 
                 if mime == "application/vnd.google-apps.folder":
                     _baixar_recursivo(item_id, os.path.join(caminho_atual, nome))
@@ -698,7 +826,7 @@ def converter_data_segura(serie):
 # ESTADO DA META E CONFIGURAÇÃO DA PASTA
 # ============================================================
 if "meta_mensal" not in st.session_state:
-    st.session_state.meta_mensal = 15000.0
+    st.session_state.meta_mensal = carregar_meta_persistente(15000.0)
 if "editando_meta" not in st.session_state:
     st.session_state.editando_meta = False
 
@@ -720,13 +848,16 @@ pasta_relatorios = st.sidebar.text_input(
 if st.sidebar.button("🔄 Recarregar relatórios"):
     obter_pasta_relatorios.clear()
     carregar_dados_consolidados.clear()
+    st.session_state.meta_mensal = carregar_meta_persistente(
+        st.session_state.meta_mensal
+    )
     st.rerun()
 
 df_vendas, logs = carregar_dados_consolidados(pasta_relatorios)
 
 
 # ============================================================
-# SIDEBAR: METAS
+# SIDEBAR: METAS (PERSISTENTE NO GOOGLE DRIVE)
 # ============================================================
 st.sidebar.markdown("---")
 st.sidebar.markdown("### 🎯 Gestão de Metas")
@@ -741,6 +872,8 @@ if st.session_state.editando_meta:
     if st.sidebar.button("💾 Salvar e Trancar"):
         st.session_state.meta_mensal = nova_meta
         st.session_state.editando_meta = False
+        salvo_ok, msg_meta = salvar_meta_persistente(nova_meta)
+        st.session_state["feedback_meta"] = (salvo_ok, msg_meta)
         st.rerun()
 else:
     st.sidebar.info(
@@ -749,6 +882,13 @@ else:
     if st.sidebar.button("🔓 Liberar Edição"):
         st.session_state.editando_meta = True
         st.rerun()
+
+if "feedback_meta" in st.session_state:
+    salvo_ok, msg_meta = st.session_state.pop("feedback_meta")
+    if salvo_ok:
+        st.sidebar.success(msg_meta)
+    else:
+        st.sidebar.warning(msg_meta)
 
 meta_mensal_salva = float(st.session_state.meta_mensal)
 meta_anual = meta_mensal_salva * 12
