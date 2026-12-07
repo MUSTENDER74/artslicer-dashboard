@@ -1,14 +1,17 @@
+import io
 import os
 import re
 import shutil
 from pathlib import Path
 
-import gdown
 import openpyxl
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseDownload
 
 # ============================================================
 # CONFIGURAÇÃO DA PÁGINA
@@ -162,7 +165,7 @@ if not checar_login():
 
 
 # ============================================================
-# CONEXÃO COM GOOGLE DRIVE (NUVEM + LOCAL)
+# CONEXÃO COM GOOGLE DRIVE (API OFICIAL + LOCAL)
 # ============================================================
 LINK_PASTA_DRIVE = obter_secret(
     "LINK_PASTA_DRIVE",
@@ -170,26 +173,93 @@ LINK_PASTA_DRIVE = obter_secret(
 )
 
 
+def extrair_id_pasta(link_ou_id: str) -> str:
+    """Extrai o ID da pasta a partir de um link do Google Drive ou retorna o próprio ID."""
+    match = re.search(r"/folders/([a-zA-Z0-9_-]+)", str(link_ou_id))
+    return match.group(1) if match else str(link_ou_id).strip()
+
+
+def baixar_pasta_drive_api(folder_id: str, destino_local: str, creds_info: dict):
+    """Baixa recursivamente todos os arquivos e subpastas via Google Drive API."""
+    creds = service_account.Credentials.from_service_account_info(
+        creds_info,
+        scopes=["https://www.googleapis.com/auth/drive.readonly"],
+    )
+    service = build("drive", "v3", credentials=creds)
+
+    def _baixar_recursivo(id_pasta: str, caminho_atual: str):
+        os.makedirs(caminho_atual, exist_ok=True)
+        page_token = None
+        while True:
+            resp = (
+                service.files()
+                .list(
+                    q=f"'{id_pasta}' in parents and trashed = false",
+                    fields="nextPageToken, files(id, name, mimeType)",
+                    pageToken=page_token,
+                )
+                .execute()
+            )
+
+            for item in resp.get("files", []):
+                nome = item["name"]
+                mime = item["mimeType"]
+                item_id = item["id"]
+
+                if mime == "application/vnd.google-apps.folder":
+                    _baixar_recursivo(item_id, os.path.join(caminho_atual, nome))
+                elif mime == "application/vnd.google-apps.spreadsheet":
+                    # Exporta Planilha Google para .xlsx
+                    caminho_arquivo = os.path.join(caminho_atual, f"{nome}.xlsx")
+                    request = service.files().export_media(
+                        fileId=item_id,
+                        mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
+                    with io.FileIO(caminho_arquivo, "wb") as fh:
+                        downloader = MediaIoBaseDownload(fh, request)
+                        done = False
+                        while not done:
+                            _, done = downloader.next_chunk()
+                elif not mime.startswith("application/vnd.google-apps."):
+                    # Baixa arquivos normais (.csv, .xlsx, .xls, etc.)
+                    caminho_arquivo = os.path.join(caminho_atual, nome)
+                    request = service.files().get_media(fileId=item_id)
+                    with io.FileIO(caminho_arquivo, "wb") as fh:
+                        downloader = MediaIoBaseDownload(fh, request)
+                        done = False
+                        while not done:
+                            _, done = downloader.next_chunk()
+
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+
+    _baixar_recursivo(folder_id, destino_local)
+
+
 @st.cache_data(ttl=600, show_spinner="Sincronizando relatórios com o Google Drive...")
 def obter_pasta_relatorios(link_drive):
-    """Usa a pasta H:\\ se estiver no seu PC, ou baixa do Google Drive se estiver na nuvem."""
+    """Usa a pasta H:\\ se estiver no seu PC, ou baixa via Google Drive API na nuvem."""
     if os.path.exists(PASTA_LOCAL):
         return PASTA_LOCAL, None
+
+    creds_secret = obter_secret("gcp_service_account")
+    if not creds_secret:
+        return (
+            PASTA_NUVEM,
+            "Credenciais `[gcp_service_account]` não configuradas em Settings → Secrets.",
+        )
 
     if link_drive and "COLE_AQUI" not in link_drive:
         try:
             if os.path.exists(PASTA_NUVEM):
                 shutil.rmtree(PASTA_NUVEM)
             os.makedirs(PASTA_NUVEM, exist_ok=True)
-            gdown.download_folder(
-                url=link_drive,
-                output=PASTA_NUVEM,
-                quiet=True,
-                use_cookies=False,
-            )
+            folder_id = extrair_id_pasta(link_drive)
+            baixar_pasta_drive_api(folder_id, PASTA_NUVEM, dict(creds_secret))
             return PASTA_NUVEM, None
         except Exception as erro:
-            return PASTA_NUVEM, f"Erro ao baixar pasta do Google Drive: {erro}"
+            return PASTA_NUVEM, f"Erro ao baixar pasta do Google Drive via API: {erro}"
 
     return PASTA_LOCAL, "LINK_PASTA_DRIVE não configurado em Settings → Secrets."
 
